@@ -13,7 +13,7 @@ const tailOffsetUnit = defineModel('tailOffsetUnit', { type: String })
 <template>
   <div class="offset-defaults">
     <div class="offset-default">
-      <label :for="id + '-front'">默认音频前偏移</label>
+      <label :for="id + '-front'" title="从音频 0 点到第一拍的目标距离">默认音频前偏移</label>
       <div class="offset-value-unit">
         <input :id="id + '-front'" v-model.number="leadIn" type="number" min="0" step="any" required :disabled="disabled" />
         <select v-model="leadInUnit" aria-label="前偏移单位" :disabled="disabled">

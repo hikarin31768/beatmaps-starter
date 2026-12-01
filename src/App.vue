@@ -5,7 +5,7 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
-  ArrowDownToLine, ArrowLeft, ArrowRight, AudioLines, Check, ChevronDown, ChevronRight, ChevronUp, Crop, FileImage, Folder,
+  ArrowDownToLine, ArrowLeft, ArrowRight, AudioLines, Check, ChevronDown, ChevronRight, ChevronUp, Crop, FileAudio, FileImage, Folder,
   ExternalLink, Eye, FolderOpen, History, House, Link2, LoaderCircle, Minus, Pencil, Settings2, Square, Trash2, UserRound, X,
 } from 'lucide-vue-next'
 import LoginPage from './components/LoginPage.vue'
@@ -23,8 +23,9 @@ const navigation = [
   { id: 'settings', name: '设置', icon: Settings2 },
 ]
 const steps = ['游戏目录', '流媒体账号', '谱面偏好']
+const alignmentTolerance = 1e-8
 const settings = reactive({
-  initialized: false, gameDir: '', theme: 'dark', version: 'legacy', mapper: '', leadIn: 2,
+  initialized: false, gameDir: '', theme: 'dark', logLevel: 'INFO', version: 'legacy', mapper: '', leadIn: 2,
   leadInUnit: 'seconds', tailOffset: 2, tailOffsetUnit: 'seconds',
   ...Object.fromEntries(platforms.map(({ qualityKey, qualities }) => [qualityKey, qualities[0][0]])),
 })
@@ -105,13 +106,14 @@ const trackDuration = computed(() => {
 })
 const canDoubleBpm = computed(() => Number.isFinite(Number(map.bpm)) && Number(map.bpm) >= 1 && Number(map.bpm) <= 500)
 const canHalveBpm = computed(() => Number.isFinite(Number(map.bpm)) && Number(map.bpm) >= 2 && Number(map.bpm) <= 1000)
-const currentLeadIn = computed(() => analysis.value ? Math.max(0, analysis.value.leading + map.shift) : null)
+const currentFirstBeat = computed(() => analysis.value?.firstBeat == null
+  ? null : Math.max(0, analysis.value.firstBeat + map.shift))
 const currentLeadBeats = computed(() => {
   if (!canAlign.value) return null
-  const target = firstBeatAlignment(alignment.value || 'minimum')
-  return target.shift === map.shift
-    ? target.beatIndex
-    : Math.max(0, beatsFor(analysis.value.firstBeat + map.shift))
+  const beats = beatsFor(currentFirstBeat.value)
+  const nearest = Math.round(beats)
+  return alignment.value && Math.abs(currentFirstBeat.value - offsetInSeconds(nearest, 'beats')) <= alignmentTolerance
+    ? nearest : beats
 })
 const fixedLeadTarget = computed(() => fixedLeadOverride.value ?? { value: settings.leadIn, unit: settings.leadInUnit })
 const validFixedLead = computed(() => Number.isFinite(fixedLeadInput.value) && fixedLeadInput.value >= 0)
@@ -234,6 +236,7 @@ async function run(operation, message, action) {
     await action()
   } catch (reason) {
     error.value = String(reason)
+    void invoke('log_operation_error', { operation, error: error.value }).catch(() => {})
   } finally {
     busy.value = ''
     progress.value = ''
@@ -488,6 +491,18 @@ function parse() {
   run('resolve', '正在解析链接', () => openDraft(sourceUrl.value.trim()))
 }
 
+function chooseAudio() {
+  run('local-audio', '', async () => {
+    const path = await open({
+      multiple: false, title: '选择本地音频',
+      filters: [{ name: '音频', extensions: ['mp3', 'flac', 'wav', 'ogg', 'opus', 'm4a', 'aac', 'webm', 'mka'] }],
+    })
+    if (!path) return
+    const url = await invoke('local_audio_url', { path })
+    await openDraft(url)
+  })
+}
+
 async function openDraft(url, entry = null) {
   const result = await invoke('resolve_media', { url, historyId: entry?.id ?? null })
   const saved = entry?.form
@@ -495,7 +510,7 @@ async function openDraft(url, entry = null) {
   media.value = result
   historyId.value = entry?.id ?? result.id
   draftUrl.value = url
-  sourceUrl.value = url
+  sourceUrl.value = url.startsWith('file:') ? '' : url
   customCover.value = entry?.customCover ?? false
   decodedSourceDuration.value = 0
   preview.value = ''
@@ -534,27 +549,27 @@ async function analyzeAudio(id, fillBpm = true) {
     }
   } catch (reason) {
     if (id === map.id) analysisError.value = String(reason)
+    void invoke('log_operation_error', { operation: 'analysis', error: String(reason) }).catch(() => {})
   } finally {
     if (id === map.id) analyzing.value = false
   }
 }
 
-function firstBeatAlignment(mode) {
-  if (!mode || !canAlign.value) return null
-  const { leading, firstBeat } = analysis.value
+function alignmentShift(mode) {
+  if (!mode || !canAlign.value) return 0
+  const { firstBeat } = analysis.value
   const period = 60 / map.bpm
-  const target = fixedLeadTarget.value
-  const beatIndex = Math.max(0, mode === 'minimum'
-    ? Math.ceil(firstBeat / period - 1e-9)
-    : Math.max(Math.ceil((firstBeat - leading) / period - 1e-9),
-      Math.round((offsetInSeconds(target.value, target.unit) + firstBeat - leading) / period)))
+  const { value, unit } = fixedLeadTarget.value
+  const beatIndex = mode === 'minimum'
+    ? Math.ceil((firstBeat - alignmentTolerance) / period)
+    : Math.round(unit === 'beats' ? value : beatsFor(value))
   const shift = beatIndex * period - firstBeat
-  return { beatIndex, shift: Math.abs(shift) < 1e-8 ? 0 : shift }
+  return Math.abs(shift) <= alignmentTolerance ? 0 : shift
 }
 
 function applyAlignment(mode) {
   if (mode === 'fixed' && canAlign.value && !fixedLeadOverride.value) fixedLeadOverride.value = fixedLeadTarget.value
-  const shift = firstBeatAlignment(mode)?.shift ?? 0
+  const shift = alignmentShift(mode)
   alignment.value = mode
   if (mode !== 'fixed') editingFixedLead.value = false
   if (shift === map.shift) return
@@ -573,8 +588,7 @@ function alignPreviewRange() {
 
 async function editFixedLead() {
   if (!editingFixedLead.value) {
-    const { value, unit } = fixedLeadTarget.value
-    fixedLeadInput.value = Number(beatsFor(offsetInSeconds(value, unit)).toFixed(3))
+    fixedLeadInput.value = currentLeadBeats.value
   }
   editingFixedLead.value = true
   await nextTick()
@@ -767,17 +781,23 @@ async function openExport(path) {
           <div class="home-surface">
             <div class="home-symbol" aria-hidden="true"><AudioLines :size="37" :stroke-width="1.6" /></div>
             <h1>从一首歌开始制谱</h1>
-            <p class="muted">粘贴歌曲或视频链接，准备 Beat Saber 谱面的音频和封面。</p>
+            <p class="muted">粘贴歌曲或视频链接，或选择本地音频开始制谱。</p>
             <form class="parse-form" @submit.prevent="parse">
               <label class="url-field">
                 <Link2 :size="20" aria-hidden="true" />
                 <input v-model="sourceUrl" aria-label="歌曲或视频链接" type="text" placeholder="粘贴歌曲或视频链接" required spellcheck="false" :disabled="!!busy" />
               </label>
-              <button type="submit" class="button primary parse-button" :disabled="!!busy || !sourceUrl.trim()">
-                <LoaderCircle v-if="busy" class="spin" :size="18" />
-                {{ busy ? progress : '解析链接' }}
-                <ArrowRight v-if="!busy" :size="18" />
-              </button>
+              <div class="parse-actions">
+                <button type="submit" class="button primary parse-button" :disabled="!!busy || !sourceUrl.trim()">
+                  <LoaderCircle v-if="busy === 'resolve'" class="spin" :size="18" />
+                  {{ busy === 'resolve' ? progress : '解析链接' }}
+                  <ArrowRight v-if="!busy" :size="18" />
+                </button>
+                <button type="button" class="button secondary" :disabled="!!busy" @click="chooseAudio">
+                  <LoaderCircle v-if="busy === 'local-audio'" class="spin" :size="18" />
+                  <FileAudio v-else :size="18" /> 选择本地音频
+                </button>
+              </div>
             </form>
             <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
             <div class="supported-platforms" aria-label="支持的平台">
@@ -798,7 +818,10 @@ async function openExport(path) {
                 </div>
               </div>
               <div class="media-heading">
-                <div class="media-source"><PlatformIcon :platform="media.platform" />{{ sourcePlatform.name }}
+                <div class="media-source">
+                  <PlatformIcon v-if="sourcePlatform" :platform="media.platform" />
+                  <FileAudio v-else :size="17" />
+                  {{ sourcePlatform?.name ?? '本地音频' }}
                   <span v-if="media.duration > 0" class="duration">{{ durationText(media.duration) }}</span>
                 </div>
                 <button type="button" class="media-title" :disabled="!!busy" aria-label="编辑歌曲信息" :aria-expanded="editing" @click="editMetadata">
@@ -829,11 +852,11 @@ async function openExport(path) {
                       :disabled="!!busy || !canAlign" :aria-label="leadBeatLabel ? `调整固定前偏移，当前 ${leadBeatLabel}` : '调整固定前偏移'"
                       :aria-expanded="editingFixedLead" @click="editFixedLead">{{ leadBeatLabel || '—' }}</button>
                     <template v-else-if="leadBeatLabel">{{ leadBeatLabel }}</template>
-                    <span v-if="currentLeadIn != null" :class="{ 'offset-positive': map.shift > 0, 'offset-negative': map.shift < 0 }">（{{ offsetSeconds.format(map.shift) }} 秒）</span>
+                    <span v-if="analysis" :class="{ 'offset-positive': map.shift > 0, 'offset-negative': map.shift < 0 }">（{{ offsetSeconds.format(map.shift) }} 秒）</span>
                   </span>
                   <button type="button" class="button secondary" :disabled="!!busy || !canAlign" :aria-pressed="alignment === 'minimum'"
                     @click="applyAlignment('minimum')">最小变动</button>
-                  <button type="button" class="button secondary" :class="{ 'alignment-suggested': alignment !== 'fixed' && currentLeadIn != null && currentLeadIn < 2 }"
+                  <button type="button" class="button secondary" :class="{ 'alignment-suggested': alignment !== 'fixed' && currentFirstBeat != null && currentFirstBeat < 2 }"
                     :disabled="!!busy || !canAlign" :aria-pressed="alignment === 'fixed'" @click="applyAlignment('fixed')">按固定值</button>
                   <button v-if="alignment" type="button" class="text-button" :disabled="!!busy" @click="applyAlignment('')">还原</button>
                 </div>
@@ -844,7 +867,7 @@ async function openExport(path) {
                 </label>
               </div>
               <div v-if="editingFixedLead" class="fixed-lead-editor" @keydown.esc.prevent.stop="closeFixedLeadEditor">
-                <label for="fixed-lead">目标前留白（拍）</label>
+                <label for="fixed-lead">目标首拍位置（拍）</label>
                 <input id="fixed-lead" ref="fixedLeadField" v-model.number="fixedLeadInput" type="number" min="0" step="any"
                   :disabled="!!busy" @keydown.enter.prevent="saveFixedLead" />
                 <button type="button" class="button primary" :disabled="!!busy || !validFixedLead || !canAlign" @click="saveFixedLead">保存</button>
@@ -964,6 +987,16 @@ async function openExport(path) {
                 <div class="path-field">
                   <input id="settings-game" v-model="changes.gameDir" placeholder="选择或输入游戏目录" spellcheck="false" :disabled="!!busy" />
                   <button type="button" class="button secondary" :disabled="!!busy" @click="browseDirectory('settings')"><FolderOpen :size="16" /> 浏览</button>
+                </div>
+              </div>
+              <div class="settings-row log-settings-row">
+                <label for="log-level">日志等级</label>
+                <div class="log-controls">
+                  <select id="log-level" v-model="changes.logLevel" :disabled="!!busy">
+                    <option value="INFO">INFO</option>
+                    <option value="DEBUG">DEBUG</option>
+                  </select>
+                  <button class="button secondary" type="button" :disabled="!!busy" @click="run('logs', '', () => invoke('open_log_directory'))">打开日志目录</button>
                 </div>
               </div>
               <div class="settings-row">

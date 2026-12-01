@@ -3,6 +3,7 @@
 mod accounts;
 mod discovery;
 mod history;
+mod logging;
 mod media;
 mod platform;
 mod state;
@@ -37,6 +38,11 @@ fn save_settings(mut settings: Settings, state: tauri::State<'_, State>) -> Resu
     }
     settings.normalize_quality_preferences();
     state.save_settings(&settings)?;
+    state.log.set_level(settings.log_level);
+    state.log.info(
+        "settings.saved",
+        serde_json::json!({"logLevel": settings.log_level}),
+    );
     Ok(settings)
 }
 
@@ -143,6 +149,21 @@ fn show_directory(dir: &std::path::Path) -> Result<()> {
         .map_err(|e| state::issue("无法打开谱面目录", e))
 }
 
+#[tauri::command]
+fn open_log_directory(state: tauri::State<'_, State>) -> Result<()> {
+    let path = state.log.dir();
+    std::fs::create_dir_all(path).map_err(|error| state::issue("无法创建日志目录", error))?;
+    show_directory(path).map_err(|error| state::issue("无法打开日志目录", error))
+}
+
+#[tauri::command]
+fn log_operation_error(operation: String, error: String, state: tauri::State<'_, State>) {
+    state.log.info(
+        "operation.error",
+        serde_json::json!({"operation": operation, "error": error}),
+    );
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -159,12 +180,21 @@ fn main() {
                 app.path().resource_dir()?.join("runtime")
             };
             // Node's module loader needs a normal Windows path for the helper script.
-            app.manage(State::new(dir, dunce::simplified(&tools).to_path_buf())?);
+            let state = State::new(dir, dunce::simplified(&tools).to_path_buf())?;
+            let level = state.settings().unwrap_or_default().log_level;
+            state.log.set_level(level);
+            state.log.info(
+                "app.started",
+                serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "logLevel": level}),
+            );
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_settings,
+            open_log_directory,
+            log_operation_error,
             validate_game_dir,
             discover_game,
             game_dialog_directory,
@@ -182,6 +212,7 @@ fn main() {
             accounts::open_youtube,
             accounts::open_youtube_cookie_extension,
             media::resolve_media,
+            media::local_audio_url,
             media::prepare_cover_crop,
             media::apply_cover_crop,
             media::discard_cover_crop,
@@ -201,6 +232,12 @@ fn main() {
 
 fn emit_progress(app: &AppHandle, operation: &str, message: &str) {
     use tauri::Emitter;
+    if let Some(state) = app.try_state::<State>() {
+        state.log.info(
+            "operation.progress",
+            serde_json::json!({"operation": operation, "message": message}),
+        );
+    }
     let _ = app.emit_to(
         "main",
         "media-progress",

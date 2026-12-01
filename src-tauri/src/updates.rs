@@ -1,9 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
-use tauri::{ipc::Channel, AppHandle, Url};
+use tauri::{ipc::Channel, AppHandle, Manager, Url};
 use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
 
-use crate::state::{issue, Result};
+use crate::{
+    logging::BodyKind,
+    state::{issue, Result, State},
+};
+use serde_json::json;
 
 const DEFAULT_UPDATE_ENDPOINT: &str =
     "https://github.com/hikarin31768/beatmaps-starter/releases/latest/download/latest.json";
@@ -31,7 +35,7 @@ struct GithubRelease {
     prerelease: bool,
 }
 
-async fn github_release_notes(installer: &Url) -> Option<String> {
+async fn github_release_notes(state: &State, installer: &Url) -> Option<String> {
     if installer.scheme() != "https" || installer.host_str() != Some("github.com") {
         return None;
     }
@@ -47,13 +51,16 @@ async fn github_release_notes(installer: &Url) -> Option<String> {
     {
         return None;
     }
-    let release: GithubRelease = reqwest::Client::new()
+    let request = state
+        .client
         .get(format!(
             "https://api.github.com/repos/hikarin31768/beatmaps-starter/releases/tags/{tag}"
         ))
         .header(reqwest::header::USER_AGENT, "Beatmaps-Starter")
-        .timeout(Duration::from_secs(8))
-        .send()
+        .timeout(Duration::from_secs(8));
+    let release: GithubRelease = state
+        .log
+        .send(request, BodyKind::Text)
         .await
         .ok()?
         .error_for_status()
@@ -68,6 +75,7 @@ async fn github_release_notes(installer: &Url) -> Option<String> {
 }
 
 async fn available_update(app: &AppHandle) -> Result<Option<Update>> {
+    let state = app.state::<State>();
     let endpoint = option_env!("BEATMAPS_UPDATE_ENDPOINT")
         .map(str::trim)
         .filter(|url| !url.is_empty())
@@ -90,15 +98,28 @@ async fn available_update(app: &AppHandle) -> Result<Option<Update>> {
         builder = builder.pubkey(pubkey);
     }
     let updater = builder.build().map_err(|e| issue("无法配置更新", e))?;
+    state.log.info("update.check", json!({"url": endpoint}));
     match updater.check().await {
-        Ok(update) => Ok(update),
+        Ok(update) => {
+            state.log.info(
+                "update.status",
+                json!({"version": update.as_ref().map(|value| &value.version)}),
+            );
+            if let Some(update) = &update {
+                state.log.debug("update.available", json!({"version": update.version, "body": update.body, "url": update.download_url}));
+            }
+            Ok(update)
+        }
         Err(UpdaterError::ReleaseNotFound) if endpoint == DEFAULT_UPDATE_ENDPOINT => {
             // GitHub also returns 404 when a formal release lacks latest.json.
-            let response = reqwest::Client::new()
+            let request = state
+                .client
                 .get(LATEST_RELEASE_API)
                 .header(reqwest::header::USER_AGENT, "Beatmaps-Starter")
-                .timeout(Duration::from_secs(10))
-                .send()
+                .timeout(Duration::from_secs(10));
+            let response = state
+                .log
+                .send(request, BodyKind::Text)
                 .await
                 .map_err(|e| issue("无法查询 GitHub 正式版", e))?;
             if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -124,7 +145,7 @@ pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>> {
         .filter(|body| !body.trim().is_empty() && body.trim() != placeholder);
     let notes = match notes {
         Some(notes) => Some(notes),
-        None => github_release_notes(&update.download_url).await,
+        None => github_release_notes(&app.state::<State>(), &update.download_url).await,
     };
     Ok(Some(UpdateInfo {
         version: update.version,

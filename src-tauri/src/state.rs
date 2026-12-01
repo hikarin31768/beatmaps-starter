@@ -9,7 +9,10 @@ use std::{
 use tempfile::NamedTempFile;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::media::Draft;
+use crate::{
+    logging::{Level, Logger},
+    media::Draft,
+};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -23,6 +26,7 @@ pub enum Platform {
     Netease,
     Bilibili,
     Youtube,
+    Local,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -47,6 +51,7 @@ pub struct Settings {
     pub initialized: bool,
     pub game_dir: String,
     pub theme: String,
+    pub log_level: Level,
     pub version: MapVersion,
     pub mapper: String,
     pub lead_in: f64,
@@ -64,6 +69,7 @@ impl Default for Settings {
             initialized: false,
             game_dir: String::new(),
             theme: "dark".into(),
+            log_level: Level::Info,
             version: MapVersion::Legacy,
             mapper: String::new(),
             lead_in: 2.0,
@@ -110,6 +116,7 @@ pub struct State {
     pub redirects: reqwest::Client,
     pub tools: PathBuf,
     pub dir: PathBuf,
+    pub log: Logger,
     pub draft: AsyncMutex<Option<Draft>>,
     pub(crate) storage: Mutex<()>,
 }
@@ -130,6 +137,7 @@ impl State {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             tools,
+            log: Logger::new(dir.join("logs")),
             dir,
             draft: AsyncMutex::new(None),
             storage: Mutex::new(()),

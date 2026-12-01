@@ -8,6 +8,7 @@ use std::{
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::{
+    logging::BodyKind,
     platform::{self, bili_data, bili_json, host_is, http_error},
     state::{issue, Credential, Platform, Result, State},
     tools,
@@ -59,13 +60,15 @@ pub async fn start_qr(platform: Platform, state: tauri::State<'_, State>) -> Res
             )
         }
         Platform::Bilibili => {
-            let response = state
+            let request = state
                 .client
                 .get(format!(
                     "{BILI_PASSPORT}/x/passport-login/web/qrcode/generate"
                 ))
-                .header(header::REFERER, platform::BILI_REFERER)
-                .send()
+                .header(header::REFERER, platform::BILI_REFERER);
+            let response = state
+                .log
+                .send(request, BodyKind::Account)
                 .await
                 .map_err(http_error)?;
             let data = bili_data(response).await?;
@@ -75,6 +78,7 @@ pub async fn start_qr(platform: Platform, state: tauri::State<'_, State>) -> Res
             )
         }
         Platform::Youtube => return Err("YouTube 使用浏览器登录和 Cookie 导入".into()),
+        Platform::Local => return Err("本地音频无需登录".into()),
     };
     if key.is_empty() || url.is_empty() {
         return Err("平台未能生成二维码，请重试".into());
@@ -107,12 +111,14 @@ pub async fn poll_qr(
             }
         }
         Platform::Bilibili => {
-            let response = state
+            let request = state
                 .client
                 .get(format!("{BILI_PASSPORT}/x/passport-login/web/qrcode/poll"))
                 .header(header::REFERER, platform::BILI_REFERER)
-                .query(&[("qrcode_key", key)])
-                .send()
+                .query(&[("qrcode_key", key)]);
+            let response = state
+                .log
+                .send(request, BodyKind::Account)
                 .await
                 .map_err(http_error)?;
             let mut cookies: Vec<_> = response
@@ -153,6 +159,7 @@ pub async fn poll_qr(
             }
         }
         Platform::Youtube => Err("YouTube 使用浏览器登录和 Cookie 导入".into()),
+        Platform::Local => Err("本地音频无需登录".into()),
     }
 }
 
@@ -481,11 +488,13 @@ pub async fn import_youtube(
         .map(|(key, value)| format!("{key}={value}"))
         .collect::<Vec<_>>()
         .join("; ");
-    let html = state
+    let request = state
         .client
         .get("https://www.youtube.com/account")
-        .header(header::COOKIE, cookie_header)
-        .send()
+        .header(header::COOKIE, cookie_header);
+    let html = state
+        .log
+        .send(request, BodyKind::Account)
         .await
         .map_err(http_error)?
         .error_for_status()

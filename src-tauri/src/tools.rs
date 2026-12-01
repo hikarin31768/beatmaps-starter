@@ -5,7 +5,11 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command};
 
-use crate::state::{issue, Result, State};
+use crate::{
+    logging::{logged_body, BodyKind},
+    state::{issue, Result, State},
+};
+use serde_json::{json, Value};
 
 pub fn executable(state: &State, name: &str) -> PathBuf {
     let filename = if cfg!(windows) {
@@ -29,11 +33,52 @@ pub fn command(state: &State, name: &str) -> Command {
     process
 }
 
-pub async fn run(mut process: Command, name: &str, limit: u64) -> Result<Output> {
-    let output = tokio::time::timeout(Duration::from_secs(limit), process.output())
+pub async fn run(state: &State, mut process: Command, name: &str, limit: u64) -> Result<Output> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let started = std::time::Instant::now();
+    if state.log.is_debug() {
+        let args: Vec<_> = process
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        state.log.debug(
+            "tool.request",
+            json!({"id": id, "tool": name, "args": args}),
+        );
+    }
+    let result = tokio::time::timeout(Duration::from_secs(limit), process.output())
         .await
-        .map_err(|_| format!("{name} 运行超时，请重试"))?
-        .map_err(|e| spawn_error(name, e))?;
+        .map_err(|_| format!("{name} 运行超时，请重试"))
+        .and_then(|result| result.map_err(|e| spawn_error(name, e)));
+    state.log.info(
+        "tool.status",
+        json!({
+            "id": id, "tool": name, "elapsedMs": started.elapsed().as_millis(),
+            "exitCode": result.as_ref().ok().and_then(|output| output.status.code()),
+            "error": result.as_ref().err(),
+        }),
+    );
+    let output = result?;
+    if state.log.is_debug() {
+        let stdout = if name == "FFmpeg" {
+            json!({"binaryBodyBytes": output.stdout.len()})
+        } else {
+            logged_body(&output.stdout, BodyKind::Text)
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr
+            .lines()
+            .filter(|line| !line.starts_with("[debug] Proxy map:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        state.log.debug(
+            "tool.response",
+            json!({
+                "id": id, "tool": name, "stdout": stdout, "stderr": stderr,
+            }),
+        );
+    }
     if !output.status.success() {
         return Err(tool_failure(name, &output.stderr));
     }
@@ -77,6 +122,24 @@ pub async fn netease(state: &State, calls: serde_json::Value) -> Result<Vec<serd
         .await
         .map_err(|e| issue("无法创建网易云缓存目录", e))?;
     let mut process = command(state, "node");
+    let id = uuid::Uuid::new_v4().to_string();
+    let started = std::time::Instant::now();
+    let debug = state.log.is_debug();
+    let operations: Vec<_> = calls
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|call| &call["operation"])
+        .collect();
+    state.log.info(
+        "netease.request",
+        json!({"id": id, "operations": operations}),
+    );
+    if debug {
+        state
+            .log
+            .debug("netease.request-body", json!({"id": id, "body": calls}));
+    }
     process
         .arg(&script)
         .current_dir(&cache)
@@ -86,11 +149,12 @@ pub async fn netease(state: &State, calls: serde_json::Value) -> Result<Vec<serd
         .env("NODE_TLS_REJECT_UNAUTHORIZED", "1")
         .env_remove("NETEASE_COOKIE")
         .env_remove("ENABLE_RANDOM_CN_IP")
+        .env("BEATMAPS_DEBUG_HTTP", if debug { "1" } else { "0" })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(if debug { Stdio::piped() } else { Stdio::null() });
     let mut child = process.spawn().map_err(|e| spawn_error("node", e))?;
-    let output = tokio::time::timeout(Duration::from_secs(35), async {
+    let result = tokio::time::timeout(Duration::from_secs(35), async {
         let mut input = child.stdin.take().unwrap();
         input.write_all(calls.to_string().as_bytes()).await?;
         input.shutdown().await?;
@@ -98,8 +162,32 @@ pub async fn netease(state: &State, calls: serde_json::Value) -> Result<Vec<serd
         child.wait_with_output().await
     })
     .await
-    .map_err(|_| "网易云请求超时，请检查网络后重试")?
-    .map_err(|e| issue("无法读取网易云响应", e))?;
+    .map_err(|_| "网易云请求超时，请检查网络后重试".to_owned())
+    .and_then(|result| result.map_err(|e| issue("无法读取网易云响应", e)));
+    state.log.info(
+        "netease.status",
+        json!({
+            "id": id, "elapsedMs": started.elapsed().as_millis(),
+            "exitCode": result.as_ref().ok().and_then(|output| output.status.code()),
+            "error": result.as_ref().err(),
+        }),
+    );
+    let output = result?;
+    if debug {
+        for line in output.stderr.split(|&byte| byte == b'\n') {
+            if let Ok(detail) = serde_json::from_slice::<Value>(line) {
+                state
+                    .log
+                    .debug("netease.http", json!({"id": id, "exchange": detail}));
+            }
+        }
+        state.log.debug(
+            "netease.response-body",
+            json!({
+                "id": id, "body": logged_body(&output.stdout, BodyKind::Account),
+            }),
+        );
+    }
     if !output.status.success() {
         if serde_json::from_slice::<serde_json::Value>(&output.stdout)
             .is_ok_and(|reply| reply["error"] == "dependency")

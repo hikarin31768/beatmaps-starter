@@ -11,7 +11,6 @@ const PERIOD_STEP: usize = 10;
 #[serde(rename_all = "camelCase")]
 pub struct Analysis {
     pub bpm: Option<f64>,
-    pub leading: f64,
     pub first_beat: Option<f64>,
 }
 
@@ -56,7 +55,8 @@ pub fn analyze(pcm: &[u8]) -> Result<Analysis> {
         .min(peak * 10.0_f32.powf(-42.0 / 20.0))
         .max(0.00001);
     let window = peaks.iter().position(|value| *value > gate);
-    let leading = window.map_or(mono.len(), |index| {
+    // Aubio can estimate a transient slightly before the signal starts.
+    let first_audible = window.map_or(mono.len(), |index| {
         let start = index * (RATE / 100);
         let end = (start + RATE / 100).min(mono.len());
         (start..end)
@@ -122,22 +122,19 @@ pub fn analyze(pcm: &[u8]) -> Result<Analysis> {
                 .map(|(pos, _)| *pos as f64 / RATE as f64)
                 .find_map(|time| {
                     let grid = phase + ((time - phase) / period).round() * period;
-                    (time >= leading - 0.025 && (grid - time).abs() <= 0.025)
-                        .then_some(grid.max(leading))
+                    (time >= first_audible - 0.025 && (grid - time).abs() <= 0.025)
+                        .then_some(grid.max(first_audible))
                 });
-            first_on_grid.unwrap_or_else(|| phase + ((leading - phase) / period).ceil() * period)
+            first_on_grid
+                .unwrap_or_else(|| phase + ((first_audible - phase) / period).ceil() * period)
         })
         .or_else(|| {
             hits.iter()
                 .map(|(pos, _)| *pos as f64 / RATE as f64)
-                .find(|time| *time >= leading - 0.025)
-                .map(|time| time.max(leading))
+                .find(|time| *time >= first_audible - 0.025)
+                .map(|time| time.max(first_audible))
         });
-    Ok(Analysis {
-        bpm,
-        leading,
-        first_beat,
-    })
+    Ok(Analysis { bpm, first_beat })
 }
 
 // ArrowVortex folds aubio onsets into each candidate beat period and scores the
@@ -376,7 +373,6 @@ mod tests {
         }
         let result = analyze(&pcm).unwrap();
         assert!((result.bpm.unwrap() - bpm).abs() < 0.15, "{:?}", result.bpm);
-        assert!((result.leading - start).abs() < 0.001);
         assert!((result.first_beat.unwrap() - start).abs() < 0.030);
     }
 
@@ -384,7 +380,6 @@ mod tests {
     fn does_not_invent_bpm_for_silence() {
         let analysis = analyze(&vec![0; RATE * 8]).unwrap();
         assert!(analysis.bpm.is_none());
-        assert_eq!(analysis.leading, 1.0);
         assert!(analysis.first_beat.is_none());
     }
 }

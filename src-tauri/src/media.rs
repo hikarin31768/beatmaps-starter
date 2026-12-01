@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use crate::{
     discovery, emit_progress, history,
-    platform::{self, Metadata, Quality},
+    logging::BodyKind,
+    platform::{self, Metadata, Quality, Source},
     state::{issue, MapVersion, Platform, Result, State},
     tempo, tools,
 };
@@ -208,6 +209,63 @@ impl MediaView {
 }
 
 #[tauri::command]
+pub fn local_audio_url(path: PathBuf) -> Result<String> {
+    reqwest::Url::from_file_path(path)
+        .map(|url| url.into())
+        .map_err(|_| "本地音频路径无效".into())
+}
+
+async fn check_local_audio(path: &Path) -> Result<()> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err("请选择音频文件".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err("找不到原音频文件，请把它放回原路径或重新选择文件".into())
+        }
+        Err(error) => Err(issue("无法访问本地音频", error)),
+    }
+}
+
+pub(crate) async fn local_metadata(
+    state: &State,
+    path: PathBuf,
+    lookup_cover: bool,
+) -> Result<Metadata> {
+    check_local_audio(&path).await?;
+    let audio = probe_audio(state, &path).await?;
+    let cover_url = match (lookup_cover, audio.title.as_deref()) {
+        (true, Some(title)) => platform::netease_cover_for_tags(
+            state,
+            title,
+            audio.artist.as_deref().unwrap_or_default(),
+            audio.album.as_deref().unwrap_or_default(),
+            audio.duration,
+        )
+        .await
+        .unwrap_or_default(),
+        _ => String::new(),
+    };
+    let title = audio.title.unwrap_or_else(|| {
+        path.file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "本地音频".into())
+    });
+    Ok(Metadata {
+        title,
+        artist: audio.artist.unwrap_or_default(),
+        cover_url,
+        duration: audio.duration,
+        chorus: None,
+        qualities: vec![Quality {
+            id: "original".into(),
+            label: "原文件音质".into(),
+            bitrate: audio.bitrate / 1000,
+        }],
+        source: Source::Local(path),
+    })
+}
+
+#[tauri::command]
 pub async fn resolve_media(
     url: String,
     history_id: Option<String>,
@@ -220,11 +278,12 @@ pub async fn resolve_media(
         .transpose()?;
     let mut draft = state.draft.lock().await;
     emit_progress(&app, "resolve", "正在获取歌曲信息");
-    let metadata = platform::resolve(&state, &url).await?;
-    let remote = if saved.as_ref().is_some_and(|entry| entry.draft.custom_cover) {
-        None
-    } else {
+    let lookup_cover = !saved.as_ref().is_some_and(|entry| entry.draft.custom_cover);
+    let metadata = platform::resolve(&state, &url, lookup_cover).await?;
+    let remote = if lookup_cover {
         remote_cover(&state, &metadata).await.ok()
+    } else {
+        None
     };
     let (cover_source, cover, thumbnail) = if let Some((source, cover)) = remote {
         let thumbnail = cover_thumbnail(&cover)?;
@@ -262,11 +321,13 @@ pub async fn resolve_media(
 
 async fn remote_cover(state: &State, metadata: &Metadata) -> Result<(Arc<[u8]>, Vec<u8>)> {
     let url = platform::media_url(&metadata.cover_url)?;
-    let response = state
+    let request = state
         .client
         .get(url)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
+        .timeout(std::time::Duration::from_secs(10));
+    let response = state
+        .log
+        .send(request, BodyKind::Media)
         .await
         .map_err(platform::http_error)?
         .error_for_status()
@@ -495,6 +556,10 @@ async fn audio_source(state: &State, draft: &mut Draft, quality: &str) -> Result
     {
         return Err("请选择一种可用的音质".into());
     }
+    if let Source::Local(path) = &draft.metadata.source {
+        check_local_audio(path).await?;
+        return Ok(path.clone());
+    }
     let cache = if draft
         .metadata
         .qualities
@@ -541,7 +606,7 @@ pub async fn analyze_audio(id: String, state: tauri::State<'_, State>) -> Result
         "wav",
         "pipe:1",
     ]);
-    let output = tools::run(process, "FFmpeg", 300).await?;
+    let output = tools::run(&state, process, "FFmpeg", 300).await?;
     drop(guard);
     let analysis = tauri::async_runtime::spawn_blocking(move || {
         tempo::analyze(tempo::wave_samples(&output.stdout)?)
@@ -594,7 +659,7 @@ pub async fn preview_audio(
     process
         .args(["-c:a", "libvorbis", "-q:a", "3"])
         .arg(&clip_path);
-    tools::run(process, "FFmpeg", 300).await?;
+    tools::run(&state, process, "FFmpeg", 300).await?;
     clip.scope
         .allow_file(&clip_path)
         .map_err(|e| issue("无法加载试听音轨", e))?;
@@ -702,7 +767,7 @@ async fn encode_song(
                 "ogg",
             ])
             .arg(song);
-        tools::run(process, "FFmpeg", 300)
+        tools::run(state, process, "FFmpeg", 300)
     };
     let size = || {
         fs::metadata(song)
@@ -713,7 +778,7 @@ async fn encode_song(
     let mut output = if copied {
         let mut process = ffmpeg_input(state, input, "info");
         process.args(["-c:a", "copy", "-f", "ogg"]).arg(song);
-        tools::run(process, "FFmpeg", 300).await?
+        tools::run(state, process, "FFmpeg", 300).await?
     } else if source.lossless() {
         encode("-q:a", "10").await?
     } else if source.bitrate > 0 {
@@ -774,7 +839,7 @@ async fn encode_song(
                 "pipe:1",
             ])
             .stdout(std::process::Stdio::null());
-        output = tools::run(measure, "FFmpeg", 300).await?;
+        output = tools::run(state, measure, "FFmpeg", 300).await?;
     }
     let lufs = String::from_utf8_lossy(&output.stderr)
         .lines()
@@ -817,6 +882,10 @@ struct AudioSource {
     codec: String,
     rate: u32,
     bitrate: u64,
+    duration: f64,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
 }
 
 impl AudioSource {
@@ -843,53 +912,70 @@ async fn probe_audio(state: &State, path: &Path) -> Result<AudioSource> {
             "-select_streams",
             "a:0",
             "-show_entries",
-            "stream=codec_name,sample_rate,bit_rate,duration:format=duration",
+            "stream=codec_name,sample_rate,bit_rate,duration:stream_tags=title,artist,album:format=duration:format_tags=title,artist,album",
             "-of",
             "json",
         ])
         .arg(path);
-    let output = tools::run(probe, "FFprobe", 60).await?;
+    let output = tools::run(state, probe, "FFprobe", 60).await?;
     let json: Value =
         serde_json::from_slice(&output.stdout).map_err(|e| issue("无法读取音轨参数", e))?;
     let audio = &json["streams"][0];
+    if audio.is_null() {
+        return Err("文件中没有可用的音轨".into());
+    }
     let rate = probe_number(&audio["sample_rate"]) as u32;
     if rate == 0 {
         return Err("无法读取音轨采样率".into());
     }
+    let duration = [&audio["duration"], &json["format"]["duration"]]
+        .into_iter()
+        .filter_map(|value| value.as_str()?.parse::<f64>().ok())
+        .find(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or_default();
+    let tag = |name: &str| {
+        [&audio["tags"], &json["format"]["tags"]]
+            .into_iter()
+            .filter_map(Value::as_object)
+            .flat_map(|tags| tags.iter())
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .filter_map(|(_, value)| value.as_str())
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
     let mut source = AudioSource {
         codec: audio["codec_name"].as_str().unwrap_or_default().into(),
         rate,
         bitrate: probe_number(&audio["bit_rate"]),
+        duration,
+        title: tag("title"),
+        artist: tag("artist"),
+        album: tag("album"),
     };
-    if !source.lossless() && source.bitrate == 0 {
+    if !source.lossless() && source.bitrate == 0 && duration > 0.0 {
         // Opus in WebM generally exposes no stream bitrate. Count the selected audio packets.
-        let duration = [&audio["duration"], &json["format"]["duration"]]
-            .into_iter()
-            .filter_map(|value| value.as_str()?.parse::<f64>().ok())
-            .find(|value| *value > 0.0);
-        if let Some(duration) = duration {
-            let mut probe = tools::command(state, "ffprobe");
-            probe
-                .args([
-                    "-v",
-                    "error",
-                    "-protocol_whitelist",
-                    "file,pipe",
-                    "-select_streams",
-                    "a:0",
-                    "-show_entries",
-                    "packet=size",
-                    "-of",
-                    "csv=p=0",
-                ])
-                .arg(path);
-            let output = tools::run(probe, "FFprobe", 60).await?;
-            let bytes: u64 = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(|line| line.split(',').next()?.trim().parse::<u64>().ok())
-                .sum();
-            source.bitrate = (bytes as f64 * 8.0 / duration).round() as u64;
-        }
+        let mut probe = tools::command(state, "ffprobe");
+        probe
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "packet=size",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path);
+        let output = tools::run(state, probe, "FFprobe", 60).await?;
+        let bytes: u64 = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split(',').next()?.trim().parse::<u64>().ok())
+            .sum();
+        source.bitrate = (bytes as f64 * 8.0 / duration).round() as u64;
     }
     Ok(source)
 }
@@ -1138,6 +1224,53 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires bundled FFmpeg and FFprobe"]
+    fn local_audio_round_trips_and_exports_without_copying_source() {
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("试听 电子乐 #1 (混音) 50%.wav");
+            let mut wave = Vec::new();
+            let rate: u32 = 44_100;
+            let size = rate * 2;
+            wave.extend(b"RIFF");
+            wave.extend((size + 36).to_le_bytes());
+            wave.extend(b"WAVEfmt ");
+            wave.extend(16u32.to_le_bytes());
+            wave.extend([1, 0, 1, 0]);
+            wave.extend(rate.to_le_bytes());
+            wave.extend((rate * 2).to_le_bytes());
+            wave.extend([2, 0, 16, 0]);
+            wave.extend(b"data");
+            wave.extend(size.to_le_bytes());
+            wave.resize(44 + size as usize, 0);
+            fs::write(&path, &wave).unwrap();
+
+            let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
+            let state = State::new(dir.path().join("app-data"), tools).unwrap();
+            let url = local_audio_url(path.clone()).unwrap();
+            assert!(url.starts_with("file://"));
+            assert!(url.contains("%23") && url.contains("%25"));
+            let metadata = platform::resolve(&state, &url, true).await.unwrap();
+            assert_eq!(metadata.title, "试听 电子乐 #1 (混音) 50%");
+            assert_eq!(metadata.duration, 1.0);
+            assert!(metadata.cover_url.is_empty());
+            let Source::Local(original) = metadata.source else {
+                panic!("expected the original audio path");
+            };
+            assert_eq!(original, path);
+            let source = probe_audio(&state, &original).await.unwrap();
+            let song = dir.path().join("song.ogg");
+            encode_song(&state, &original, &song, &source, "", || {})
+                .await
+                .unwrap();
+            assert!(fs::read(song).unwrap().starts_with(b"OggS"));
+            assert_eq!(fs::read(&original).unwrap(), wave);
+            fs::remove_file(original).unwrap();
+            assert!(platform::resolve(&state, &url, true).await.is_err());
+        });
+    }
+
+    #[test]
     fn cover_exports_square_jpeg_within_limits() {
         let cover = crop_cover(DEFAULT_COVER, None).unwrap();
         assert!(cover.starts_with(&[0xff, 0xd8, 0xff]));
@@ -1183,7 +1316,7 @@ mod tests {
             let flac = dir.path().join("source.flac");
             let mut convert = ffmpeg_input(&state, &input, "error");
             convert.args(["-c:a", "flac"]).arg(&flac);
-            tools::run(convert, "FFmpeg", 300).await.unwrap();
+            tools::run(&state, convert, "FFmpeg", 300).await.unwrap();
 
             for (source_path, lossless) in [(&input, false), (&flac, true)] {
                 let source = probe_audio(&state, source_path).await.unwrap();

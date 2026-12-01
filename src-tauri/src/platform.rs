@@ -1,9 +1,13 @@
 use reqwest::{header, Url};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use crate::{
+    logging::{BodyKind, Logger},
     state::{issue, Platform, Result, State},
     tools,
 };
@@ -32,6 +36,7 @@ pub enum Source {
         cid: u64,
     },
     Youtube(String),
+    Local(PathBuf),
 }
 
 impl Source {
@@ -40,6 +45,7 @@ impl Source {
             Self::Netease(_) => Platform::Netease,
             Self::Bilibili { .. } => Platform::Bilibili,
             Self::Youtube(_) => Platform::Youtube,
+            Self::Local(_) => Platform::Local,
         }
     }
 }
@@ -84,8 +90,12 @@ fn platform_for(url: &Url) -> Option<Platform> {
     }
 }
 
-pub async fn resolve(state: &State, url: &str) -> Result<Metadata> {
+pub async fn resolve(state: &State, url: &str, lookup_cover: bool) -> Result<Metadata> {
     let mut url = Url::parse(url.trim()).map_err(|_| "请输入完整的歌曲或视频链接")?;
+    if url.scheme() == "file" && url.query().is_none() && url.fragment().is_none() {
+        let path = url.to_file_path().map_err(|_| "本地音频路径无效")?;
+        return crate::media::local_metadata(state, path, lookup_cover).await;
+    }
     let platform = platform_for(&url).ok_or("仅支持网易云音乐、Bilibili 和 YouTube 链接")?;
     let redirect = matches!(
         url.host_str(),
@@ -102,15 +112,15 @@ pub async fn resolve(state: &State, url: &str) -> Result<Metadata> {
         Platform::Netease => netease_metadata(state, &url, cookie).await,
         Platform::Bilibili => bili_metadata(state, &url, cookie).await,
         Platform::Youtube => youtube_metadata(state, &url, cookie).await,
+        Platform::Local => unreachable!("file URLs are handled before platform lookup"),
     }
 }
 
 async fn expand(state: &State, mut url: Url, platform: Platform) -> Result<Url> {
     for _ in 0..5 {
         let response = state
-            .redirects
-            .get(url.clone())
-            .send()
+            .log
+            .send(state.redirects.get(url.clone()), BodyKind::Text)
             .await
             .map_err(http_error)?;
         if !response.status().is_redirection() {
@@ -215,6 +225,87 @@ async fn netease_metadata(state: &State, url: &Url, cookie: &str) -> Result<Meta
     })
 }
 
+pub async fn netease_cover_for_tags(
+    state: &State,
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration: f64,
+) -> Option<String> {
+    let keywords = [title, artist].join(" ");
+    let calls = json!([{
+        "operation": "cloudsearch",
+        "params": { "keywords": keywords.trim(), "type": 1, "limit": 15 },
+    }]);
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        tools::netease(state, calls),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let songs = response.first()?["body"]["result"]["songs"].as_array()?;
+    matching_netease_cover(songs, title, artist, album, duration).map(str::to_owned)
+}
+
+fn normalized_tag(tag: &str) -> String {
+    tag.chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn matching_netease_cover<'a>(
+    songs: &'a [Value],
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration: f64,
+) -> Option<&'a str> {
+    let title = normalized_tag(title);
+    let artist = normalized_tag(artist);
+    let album = normalized_tag(album);
+    if title.is_empty() {
+        return None;
+    }
+    const DURATION_TOLERANCE: f64 = 3.0;
+    songs
+        .iter()
+        .filter_map(|song| {
+            let cover = song["al"]["picUrl"]
+                .as_str()
+                .filter(|url| !url.is_empty())?;
+            if normalized_tag(song["name"].as_str()?) != title {
+                return None;
+            }
+            let same_album = !album.is_empty()
+                && normalized_tag(song["al"]["name"].as_str().unwrap_or_default()) == album;
+            let same_duration = duration > 0.0
+                && song["dt"]
+                    .as_f64()
+                    .is_some_and(|ms| (ms / 1000.0 - duration).abs() <= DURATION_TOLERANCE);
+            if artist.is_empty() {
+                if !(same_album || album.is_empty() && same_duration) {
+                    return None;
+                }
+            } else {
+                let artists: Vec<_> = song["ar"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|person| person["name"].as_str())
+                    .map(normalized_tag)
+                    .collect();
+                if !artists.contains(&artist) && artists.concat() != artist {
+                    return None;
+                }
+            }
+            Some(((!same_album, !same_duration), cover))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, cover)| cover)
+}
+
 fn netease_track_call(id: &str, level: &str, cookie: &str) -> Value {
     json!({ "operation": "song_url_v1", "params": { "id": id, "level": level, "cookie": cookie } })
 }
@@ -298,7 +389,7 @@ async fn bili_metadata(state: &State, url: &Url, cookie: &str) -> Result<Metadat
             .or_else(|| video["duration"].as_f64())
             .unwrap_or_default(),
         chorus: None,
-        qualities: tracks.into_iter().map(|(quality, _)| quality).collect(),
+        qualities: tracks.into_iter().map(|track| track.quality).collect(),
         source: Source::Bilibili { query, cid },
     })
 }
@@ -317,7 +408,12 @@ pub async fn bili_json(
     if !cookie.is_empty() {
         request = request.header(header::COOKIE, cookie);
     }
-    bili_data(request.send().await.map_err(http_error)?).await
+    let kind = if path == "/x/web-interface/nav" {
+        BodyKind::Account
+    } else {
+        BodyKind::Text
+    };
+    bili_data(state.log.send(request, kind).await.map_err(http_error)?).await
 }
 
 pub async fn bili_data(response: reqwest::Response) -> Result<Value> {
@@ -337,12 +433,17 @@ pub async fn bili_data(response: reqwest::Response) -> Result<Value> {
     }
 }
 
+struct BiliTrack {
+    quality: Quality,
+    urls: Vec<Url>,
+}
+
 async fn bili_tracks(
     state: &State,
     query: &(&str, String),
     cid: u64,
     cookie: &str,
-) -> Result<Vec<(Quality, String)>> {
+) -> Result<Vec<BiliTrack>> {
     let dash = bili_json(
         state,
         "/x/player/playurl",
@@ -354,7 +455,8 @@ async fn bili_tracks(
         ],
         cookie,
     )
-    .await?["dash"]
+    .await
+    .map_err(|error| issue("Bilibili 获取音轨列表失败", error))?["dash"]
         .clone();
     let mut tracks = Vec::new();
     let mut seen = BTreeSet::new();
@@ -366,27 +468,42 @@ async fn bili_tracks(
         let Some(id) = item["id"].as_u64().filter(|&id| id != 30250) else {
             continue;
         };
-        let url = item["baseUrl"]
+        let primary = item["baseUrl"]
             .as_str()
-            .or_else(|| item["base_url"].as_str())
-            .unwrap_or_default();
-        if url.is_empty() || !seen.insert(id) {
+            .or_else(|| item["base_url"].as_str());
+        let backups = item["backupUrl"]
+            .as_array()
+            .or_else(|| item["backup_url"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        let mut urls = Vec::new();
+        for url in primary
+            .into_iter()
+            .chain(backups)
+            .filter_map(|url| media_url(url).ok())
+        {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        if urls.is_empty() || !seen.insert(id) {
             continue;
         }
         let name = match id {
             30251 => "Hi-Res 无损",
             _ => "AAC",
         };
-        tracks.push((
-            make_quality(
+        tracks.push(BiliTrack {
+            quality: make_quality(
                 &id.to_string(),
                 name,
                 item["bandwidth"].as_u64().unwrap_or_default() / 1000,
             ),
-            url.to_owned(),
-        ));
+            urls,
+        });
     }
-    tracks.sort_by_key(|(quality, _)| std::cmp::Reverse(quality.bitrate));
+    tracks.sort_by_key(|track| std::cmp::Reverse(track.quality.bitrate));
     Ok(tracks)
 }
 
@@ -412,6 +529,9 @@ fn youtube_id(url: &Url) -> Result<String> {
 
 fn youtube_process(state: &State) -> tokio::process::Command {
     let mut process = tools::command(state, "yt-dlp");
+    if state.log.is_debug() {
+        process.args(["--verbose", "--quiet"]);
+    }
     process.env("PYTHONIOENCODING", "utf-8").args([
         "--ignore-config",
         "--no-playlist",
@@ -458,7 +578,7 @@ async fn youtube_metadata(state: &State, url: &Url, cookie: &str) -> Result<Meta
     process
         .args(["--dump-single-json", "--skip-download", "--"])
         .arg(youtube_url(&id));
-    let output = tools::run(process, "yt-dlp", 90).await?;
+    let output = tools::run(state, process, "yt-dlp", 90).await?;
     let data: Value =
         serde_json::from_slice(&output.stdout).map_err(|_| "无法读取 YouTube 视频详情")?;
     if data["is_live"].as_bool() == Some(true) {
@@ -529,6 +649,7 @@ pub async fn download(state: &State, source: &Source, quality: &str, dest: &Path
         .as_ref()
         .map_or("", |account| account.cookie.as_str());
     match source {
+        Source::Local(_) => Err("本地音频直接从原文件读取".into()),
         Source::Youtube(id) => {
             let cookies = cookies_file(cookie)?;
             let mut process = youtube_process(state);
@@ -551,7 +672,7 @@ pub async fn download(state: &State, source: &Source, quality: &str, dest: &Path
                 .arg(dest)
                 .arg("--")
                 .arg(youtube_url(id));
-            tools::run(process, "yt-dlp", 300).await?;
+            tools::run(state, process, "yt-dlp", 300).await?;
             if !tokio::fs::metadata(dest)
                 .await
                 .is_ok_and(|file| file.len() > 0)
@@ -568,39 +689,54 @@ pub async fn download(state: &State, source: &Source, quality: &str, dest: &Path
                 .and_then(netease_track)
                 .filter(|track| track["level"] == quality)
                 .ok_or("当前账号已无法获取该网易云音质，请重新解析或登录")?;
-            save_track(
+            let response = request_track(
+                &state.log,
                 state.client.get(media_url(track["url"].as_str().unwrap())?),
-                dest,
             )
             .await
+            .map_err(http_error)?;
+            save_track(response, dest).await
         }
         Source::Bilibili { query, cid } => {
-            let (_, url) = bili_tracks(state, query, *cid, cookie)
+            let track = bili_tracks(state, query, *cid, cookie)
                 .await?
                 .into_iter()
-                .find(|(track, _)| track.id == quality)
+                .find(|track| track.quality.id == quality)
                 .ok_or("该 Bilibili 音质已不可用，请重新解析")?;
-            save_track(
-                state
-                    .client
-                    .get(media_url(&url)?)
-                    .header(header::REFERER, BILI_REFERER),
-                dest,
-            )
-            .await
+            download_bili_track(&state.log, &state.client, track.urls, dest)
+                .await
+                .map_err(|error| issue("Bilibili 音轨下载失败", error))
         }
     }
 }
 
-async fn save_track(request: reqwest::RequestBuilder, path: &Path) -> Result<()> {
+async fn download_bili_track(
+    log: &Logger,
+    client: &reqwest::Client,
+    urls: Vec<Url>,
+    dest: &Path,
+) -> Result<()> {
+    let mut error = "音轨没有可用的下载地址".to_owned();
+    for url in urls {
+        let request = client.get(url).header(header::REFERER, BILI_REFERER);
+        match request_track(log, request).await {
+            Ok(response) => return save_track(response, dest).await,
+            Err(reason) => error = reason.without_url().to_string(),
+        }
+    }
+    Err(error)
+}
+
+async fn request_track(
+    log: &Logger,
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    log.send(request, BodyKind::Media).await?.error_for_status()
+}
+
+async fn save_track(mut response: reqwest::Response, path: &Path) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     const LIMIT: u64 = 1024 * 1024 * 1024;
-    let mut response = request
-        .send()
-        .await
-        .map_err(http_error)?
-        .error_for_status()
-        .map_err(http_error)?;
     if response
         .content_length()
         .is_some_and(|length| length > LIMIT)
@@ -663,4 +799,82 @@ fn make_quality(id: &str, name: &str, bitrate: u64) -> Quality {
         label,
         bitrate,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn netease_cover_lookup_disambiguates_song_tags() {
+    let songs = json!([
+        {"name": "同名歌", "ar": [{"name": "其他歌手"}], "al": {"name": "专辑", "picUrl": "other"}, "dt": 240000},
+        {"name": "同名歌", "ar": [{"name": "甲"}, {"name": "乙"}], "al": {"name": "精选", "picUrl": "collection"}, "dt": 240000},
+        {"name": "同名歌", "ar": [{"name": "甲"}, {"name": "乙"}], "al": {"name": "专辑", "picUrl": "cover"}, "dt": 241000},
+    ]);
+    let songs = songs.as_array().unwrap();
+    assert_eq!(
+        matching_netease_cover(songs, "同名歌", "甲 / 乙", "专辑", 240.0),
+        Some("cover")
+    );
+    assert_eq!(
+        matching_netease_cover(songs, "同名歌", "丙", "", 240.0),
+        None
+    );
+    assert_eq!(matching_netease_cover(songs, "同名歌", "", "", 200.0), None);
+}
+
+#[cfg(test)]
+#[test]
+fn bilibili_download_uses_backup_after_forbidden() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    tauri::async_runtime::block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tauri::async_runtime::spawn(async move {
+            let replies = [
+                ("/primary", "403 Forbidden", "cdn refused this request"),
+                ("/backup", "200 OK", "audio"),
+            ];
+            for (path, status, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = BufReader::new(&mut socket);
+                let mut line = String::new();
+                request.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(&format!("GET {path} ")));
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let urls = ["/primary", "/backup"]
+            .into_iter()
+            .map(|path| Url::parse(&format!("http://{address}{path}")).unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("audio.media");
+        let log = Logger::new(dir.path().join("logs"));
+        log.set_level(crate::logging::Level::Debug);
+        download_bili_track(&log, &client, urls, &dest)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(dest).await.unwrap(), b"audio");
+        let trace = tokio::fs::read_to_string(log.dir().join("beatmaps-starter.jsonl"))
+            .await
+            .unwrap();
+        assert!(trace.contains("cdn refused this request"));
+        assert!(!trace.contains("\"body\":\"audio\""));
+        server.await.unwrap();
+    });
 }

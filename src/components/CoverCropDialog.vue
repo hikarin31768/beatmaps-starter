@@ -140,9 +140,12 @@ function cancel() {
           @pointercancel="endDrag" @lostpointercapture="endDrag" @keydown="moveWithKey"
           @selectstart.prevent @dragstart.prevent>
           <img :src="image.src" alt="待裁切的封面原图" draggable="false" />
+          <div class="cover-crop-mask" aria-hidden="true">
+            <div class="cover-crop-shade" :style="frameStyle"></div>
+          </div>
           <div class="cover-crop-frame" :style="frameStyle">
             <button type="button" class="cover-crop-handle" role="slider"
-              aria-label="调整裁切框大小" title="拖动缩放，按住 Alt 围绕中心缩放"
+              aria-label="调整裁切框大小" title="按住 Alt 围绕中心缩放"
               :aria-valuemin="1" :aria-valuemax="Math.round(maxSize * short)" :aria-valuenow="Math.round(crop.size * short)"
               :disabled="saving || short === 1" @pointerdown.stop="startDrag($event, 'resize')" @keydown.stop="resizeWithKey"></button>
           </div>

@@ -2,6 +2,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const write = process.stdout.write.bind(process.stdout)
+const debug = process.env.BEATMAPS_DEBUG_HTTP === '1'
 
 // Keep the SDK's diagnostic output away from the command's JSON reply.
 for (const method of ['log', 'debug', 'info', 'warn', 'error']) console[method] = () => {}
@@ -33,7 +34,20 @@ async function request(handler, params) {
   try {
     const { cookieToJson } = require('@neteasecloudmusicapienhanced/api/util/index.js')
     const cookies = typeof params.cookie === 'string' ? cookieToJson(params.cookie) : params.cookie || {}
-    const send = (...args) => require('@neteasecloudmusicapienhanced/api/util/request.js')(...args)
+    const upstream = require('@neteasecloudmusicapienhanced/api/util/request.js')
+    const send = debug ? async (uri, data, options) => {
+      const id = require('node:crypto').randomUUID()
+      const trace = details => process.stderr.write(JSON.stringify({ id, uri, ...details }) + '\n')
+      trace({ phase: 'request', body: data })
+      try {
+        const response = await upstream(uri, data, options)
+        trace({ phase: 'response', status: response.status, body: response.body })
+        return response
+      } catch (error) {
+        trace({ phase: 'response', status: error?.status, body: error?.body })
+        throw error
+      }
+    } : upstream
     const { body, cookie } = await handler({ ...params, cookie: cookies, timeout: 9000 }, send)
     return { body, cookie }
   } catch (error) {
@@ -43,6 +57,7 @@ async function request(handler, params) {
 
 async function main() {
   const operations = {
+    cloudsearch: require('@neteasecloudmusicapienhanced/api/module/cloudsearch.js'),
     song_detail: require('@neteasecloudmusicapienhanced/api/module/song_detail.js'),
     song_chorus: require('@neteasecloudmusicapienhanced/api/module/song_chorus.js'),
     song_url_v1: require('@neteasecloudmusicapienhanced/api/module/song_url_v1.js'),
